@@ -19,7 +19,8 @@ import { ssr } from 'three/addons/tsl/display/SSRNode.js';
 import { bloom } from 'three/addons/tsl/display/BloomNode.js';
 import { fxaa } from 'three/addons/tsl/display/FXAANode.js';
 import { Breaker, LIP, LIP_TIP, CREST, NP, setStripHalfWidth, SHAPE, setLipShape } from '../breaker.js?v=pov1';
-import { common, oceanMaterial, waveMaterial, PALETTE, puffSprites, puffAtlas, sprayPoints, setSSR } from './water.js?v=gpu1';
+import { common, oceanMaterial, waveMaterial, PALETTE, puffSprites, puffAtlas, sprayPoints, setSSR, setOceanFFT } from './water.js?v=gpu2';
+import { OceanFFT } from './ocean-fft.js?v=fft1';
 import { upgradeRider } from '../surfer.js?v=pov1';
 import * as Swell from '../swell.js?v=pov1';
 import { Board, buildRider } from '../rider.js?v=pov1';
@@ -94,6 +95,16 @@ try {
   throw e;
 }
 const isWebGPU = !!renderer.backend.isWebGPUBackend, backendName = isWebGPU ? 'WebGPU' : 'WebGL 2';
+// The FFT ocean (ocean-fft.js, WebGPU only): the wind chop on top of the swell. The wind is chosen,
+// not measured (the buoys' wind records for these mornings were not to hand): a 6 m/s breeze, from
+// the north-west over 50 km at Mavericks and with the trade wind from the east-south-east over
+// 100 km at Teahupo'o. ?wind=speed,from[,fetch km] changes it; ?fft=0 turns it off (the noise
+// ripples of the WebGL version come back).
+const qsF = new URLSearchParams(location.search);
+const SEA_STATE = { teahupoo: { U: 6, fetch: 100e3, fromDeg: 120 } }[SPOT] || { U: 6, fetch: 50e3, fromDeg: 300 };
+{ const w = (qsF.get('wind') || '').split(',').map(Number); if (w[0] > 0) SEA_STATE.U = w[0]; if (w.length > 1 && isFinite(w[1])) SEA_STATE.fromDeg = w[1]; if (w[2] > 0) SEA_STATE.fetch = w[2] * 1000; }
+const fft = isWebGPU && qsF.get('fft') !== '0' ? new OceanFFT(renderer, SEA_STATE, { N: +qsF.get('fftn') || 256 }) : null;
+const FFTP = setOceanFFT(fft);
 const coarse = matchMedia('(pointer: coarse)').matches;
 // Graphics tiers, as in Daughter: resolution, how much spray and foam (fx), SSR and bloom.
 // Ultra and High only where WebGPU runs; WebGL 2 tops out at Medium.
@@ -207,7 +218,45 @@ oceanNear.position.set(Swell.CENTER[0], SEA, -Swell.CENTER[1]);
 oceanNear.frustumCulled = false; scene.add(oceanNear);
 const ocean = new THREE.Mesh(new THREE.PlaneGeometry(40000, 40000).rotateX(-Math.PI / 2), oceanMaterial(NSET, false));
 ocean.position.y = SEA; scene.add(ocean);
-const oceans = [ocean, oceanNear];
+// With the FFT ocean, a dense patch of sea follows the camera, 400 m across, its grid finest under
+// the camera (about 0.15 m 1 m away) and coarsest at its edge (2 m): the chop moves it, and only
+// slopes the coarser sea round it. It moves in 2 m steps, so its vertices keep their places on the
+// sea between steps.
+const PATCH = { R: 200, S: 400, snap: 2 };
+function patchGeometry(R, S) {
+  const g = new THREE.BufferGeometry(), n = S + 1, pos = new Float32Array(n * n * 3), idx = new Uint32Array(S * S * 6);
+  const f = u => Math.sign(u) * u * u * R;
+  for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) { const k = 3 * (j * n + i); pos[k] = f(2 * i / S - 1); pos[k + 2] = f(2 * j / S - 1); }
+  let q = 0;
+  for (let j = 0; j < S; j++) for (let i = 0; i < S; i++) { const a = j * n + i, b = a + 1, c = a + n, d = c + 1; idx.set([a, c, b, b, c, d], q); q += 6; }
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3)); g.setIndex(new THREE.BufferAttribute(idx, 1));
+  return g;
+}
+let oceanDetail = null;
+if (fft) {
+  oceanDetail = new THREE.Mesh(patchGeometry(PATCH.R, PATCH.S), oceanMaterial(NSET, true, true));
+  oceanDetail.frustumCulled = false; oceanDetail.position.y = SEA; scene.add(oceanDetail);
+  FFTP.uPatch.value.z = PATCH.R;
+}
+const oceans = oceanDetail ? [ocean, oceanNear, oceanDetail] : [ocean, oceanNear];
+// the patch to the camera and the chop to time t, before each frame is drawn
+let fftT = -1;
+function updateOcean(t, dt) {
+  if (!fft) return;
+  const cx = Math.round(camera.position.x / PATCH.snap) * PATCH.snap, cz = Math.round(camera.position.z / PATCH.snap) * PATCH.snap;
+  oceanDetail.position.set(cx, SEA, cz);
+  FFTP.uPatch.value.set(cx, -cz, PATCH.R);
+  if (t !== fftT) { fft.update(t, Math.abs(t - fftT) < 1 ? Math.abs(t - fftT) : 0); fftT = t; }
+}
+// the chop's height at a point as the board feels it: the GPU's sea summed from its 512 biggest waves,
+// weighted as water.js weights it (all of it in the camera's patch, none near the patch's edge or in
+// very shallow water) times `w`
+function chopAt(x, y, w) {
+  if (!fft || w <= 0) return 0;
+  const p = FFTP.uPatch.value, e = Math.max(Math.abs(x - p.x), Math.abs(y - p.y)) / p.z;
+  const pw = (1 - smooth(0.7, 0.95, e)) * smooth(0.3, 1.5, SEA - elev(x, y));
+  return pw > 0 ? pw * w * fft.height(x, y, clock) : 0;
+}
 for (const o of oceans) o.material.userData.u.uDir.value.set(DIR[0], DIR[1]);
 common.uCrest.value.set(NRM[0], NRM[1]); common.uSeaDir.value.set(DIR[0], DIR[1]);
 // the background sea's height at a point, as the shader works it out
@@ -303,7 +352,9 @@ function surface(x, y, near) {
     const y2 = y1 === null ? y3 : y3 === null ? y1 : y1 * (1 - a) + y3 * a;
     if (y2 !== null && (h === null || (near === undefined ? y2 > h : Math.abs(y2 - near) < Math.abs(h - near)))) h = y2;
   }
-  return h === null ? bg(x, y) : h;
+  if (h === null) return bg(x, y) + chopAt(x, y, 1);
+  // on a strip, the chop only on its flat water (as water.js draws it)
+  return h + chopAt(x, y, 1 - smooth(0.4, 2.0, Math.abs(h - bg(x, y))));
 }
 // the wave at a point: which one, its section, how far ahead of its crest, its stage
 function waveAt(x, y) {
@@ -1327,6 +1378,7 @@ function stepReplay(dtReal) {
   motes.visible = false; mo.init = false;
   $('replayTime').textContent = `${(replay.t - replay.t0).toFixed(1)} / ${(replay.t1 - replay.t0).toFixed(1)} s`;
   if (dt > 0) listen(dt);
+  updateOcean(clock, dt);
   pipeline.render();
 }
 
@@ -1411,6 +1463,7 @@ function applySize() {
 function setTier(key) {
   const T = TIERS[key];
   Q.tier = key; Q.fx = T.fx; Q.scale = T.scale;
+  if (fft) fft.every = key === 'low' ? 2 : 1;           // the chop at half the frame rate on Low
   applySize();
   buildPipeline(T);
   showGfx();
@@ -1519,6 +1572,7 @@ renderer.setAnimationLoop(() => {
   if (dt > 0) listen(dt);
   haptics.update(dt, { active: isPlay(view), clock, mode: board.mode, h: board.h, speed: board.speed, steer: board.steer,
     pop: poseP, inBarrel: board.mode === 'ride' && board.inBarrel, wipeT: board.wipeT, impacts: lastImpacts });
+  updateOcean(clock, dt);
   pipeline.render();
 });
 if (Q.auto) runBenchmark();

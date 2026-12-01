@@ -7,6 +7,10 @@
 // - the foam lace's line width is taken from the screen-space size of its pattern, measured
 //   outside the branch that draws it (WGSL allows no derivatives inside a branch).
 // - the foam puffs are drawn as instanced sprites (WebGPU draws points one pixel wide).
+// - under WebGPU the open sea's chop is an FFT ocean (ocean-fft.js): setOceanFFT() hands its
+//   textures to the materials before they are built. A dense patch of sea round the camera
+//   (oceanMaterial(..., detail)) is moved by it; everywhere it gives the slopes and whitecaps.
+//   Under WebGL 2 the sea keeps the noise ripples above.
 import * as THREE from 'three/webgpu';
 import {
   Fn, If, uniform, uniformArray, texture, attribute, varying, vec2, vec3, vec4, float, sin, cos, dot, fract, floor,
@@ -186,35 +190,102 @@ const swellFade = (depth, xy) => {
   return smoothstep(1.0, 7.0, depth).mul(float(1).sub(smoothstep(HALF - 900, HALF - 100, max(d.x, d.y))));
 };
 
+// ---- the FFT ocean's chop (WebGPU) ----
+// F: its textures, tile sizes and the camera's patch (uPatch: centre x east, y north, half-width R; m)
+let F = null;
+export function setOceanFFT(fft) {
+  F = fft ? { fft, L: fft.Ls, N: fft.N, uPatch: uniform(new THREE.Vector3(0, 0, 1)) } : null;
+  return F;
+}
+// texture coordinates of xy in cascade c (half a texel over: texel i holds the point i L / N)
+const fftUV = (xy, c) => xy.div(F.L[c]).add(0.5 / F.N);
+// how much of the chop moves the surface at xy: all of it in the patch round the camera, fading out
+// towards the patch's edge (where the coarser sea, which only takes its slopes, takes over), and
+// none in water too shallow to hold it. main.js's chopWeight() is the same for the board.
+const patchW = xy => {
+  const d = abs(xy.sub(F.uPatch.xy)), e = max(d.x, d.y).div(F.uPatch.z);
+  return float(1).sub(smoothstep(0.7, 0.95, e)).mul(smoothstep(0.3, 1.5, waterDepth(xy)));
+};
+// the chop's displacement at xy (three.js axes: east, up, south), cascades cs weighted ws; vertex stage
+const fftDisp = (xy, cs, ws) => {
+  let d = vec3(0);
+  cs.forEach((c, i) => { const t = texture(F.fft.disp[c], fftUV(xy, c)).level(0); d = d.add(vec3(t.x, t.y, t.z.negate()).mul(ws[i])); });
+  return d;
+};
+// the chop's slope (d height / d east, d height / d north), foreshortened where the chop bunches the
+// surface sideways, and its whitecap foam; fragment stage (mipmapped, so distant water averages out)
+const fftSurface = xy => {
+  let h = vec2(0), j = vec2(0), cap = float(0);
+  F.L.forEach((L, c) => {
+    const sl = texture(F.fft.slope[c], fftUV(xy, c));
+    h = h.add(sl.xy); j = j.add(sl.zw);
+    if (c === 0) cap = texture(F.fft.disp[c], fftUV(xy, c)).w;
+  });
+  return { slope: h.div(max(j.add(1), vec2(0.25))), cap };
+};
+// whitecap foam as it looks: a solid core at the cap, broken into bubbly patches and holes towards
+// its edges and its trail. The finest octave (about 8 cm) fades out where a pixel covers more than
+// a few centimetres, so distant caps don't sparkle.
+const capFoam = (cap, xy) => {
+  const fw = length(fwidth(xy));
+  const fine = float(1).sub(smoothstep(0.02, 0.06, fw));
+  const n = vnoise(xy.mul(1.7)).mul(0.45).add(vnoise(xy.mul(5.3)).mul(0.3))
+    .add(mix(float(0.125), vnoise(xy.mul(13.0)), fine).mul(0.25));
+  const c = smoothstep(0.05, 0.85, cap);
+  return smoothstep(float(0.62).sub(c.mul(0.45)), float(0.72).sub(c.mul(0.4)), n).mul(smoothstep(0.03, 0.2, cap));
+};
+// wind slicks: the smooth lanes that the ripples (../water.js) also had
+const slickAt = xy => {
+  const a = dot(xy, C.uCrest), b = dot(xy, C.uSeaDir);
+  return smoothstep(0.45, 0.75, vnoise(vec2(a.mul(0.0035), b.mul(0.03)).add(vec2(0, C.uTime.mul(0.01)))));
+};
+
 // ---- the open sea ----
 // inner = true: the detailed square round the reef, moving with the background swell. inner =
-// false: a flat sheet to the horizon, cut away where the detailed square is. Both are cut away in
-// the bands where a breaking wave's strip lies. The geometry must lie flat (x east, y up, z south)
-// with no rotation on the mesh: main.js rotates the plane's geometry, not the mesh.
-export function oceanMaterial(maxBands, inner) {
+// false: a flat sheet to the horizon, cut away where the detailed square is. detail = true (with the
+// FFT ocean): the dense patch round the camera, moved by the swell and the chop; the other two are
+// cut away under it. All are cut away in the bands where a breaking wave's strip lies. The geometry
+// must lie flat (x east, y up, z south) with no rotation on the mesh: main.js rotates the plane's
+// geometry, not the mesh.
+export function oceanMaterial(maxBands, inner, detail = false) {
   const m = new THREE.MeshBasicNodeMaterial({ fog: false });
   const uBands = uniformArray(Array.from({ length: maxBands }, () => new THREE.Vector4()), 'vec4');
   const uDir = uniform(new THREE.Vector2(1, 0)), uVRange = uniform(new THREE.Vector2(-1e9, 1e9));
   m.userData.u = { uBands, uDir, uVRange };
   const wBase = modelWorldMatrix.mul(vec4(positionLocal, 1)).xyz;
-  let vGrad = vec2(0);
+  let vGrad = vec2(0), vXY0 = null;
   if (inner) {
     const xy = vec2(wBase.x, wBase.z.negate());
     const [h, g] = swellH(xy, C.uTime);
     const f = swellFade(waterDepth(xy), xy);
-    m.positionNode = positionLocal.add(vec3(0, h.mul(f), 0));
+    let p = positionLocal.add(vec3(0, h.mul(f), 0));
+    if (detail && F) {
+      // the chop: its long and middle waves everywhere in the patch, its ripples only close to the
+      // camera, where the grid is fine enough to carry them
+      const near = float(1).sub(smoothstep(6, 25, length(xy.sub(F.uPatch.xy))));
+      p = p.add(fftDisp(xy, [0, 1, 2], [1, 1, near]).mul(patchW(xy)));
+      vXY0 = varying(xy);
+    }
+    m.positionNode = p;
     vGrad = varying(g.mul(f));
   }
   const vW = varying(modelWorldMatrix.mul(vec4(m.positionNode || positionLocal, 1)).xyz);
   // built once, used by the colour and by what the water hands to SSR
   const xy = vec2(vW.x, vW.z.negate());
+  const xy0 = vXY0 || xy;               // where the chop's textures are read: the point before the chop moved it
   const dist = length(cameraPosition.sub(vW));
-  const g = seaRipples(xy, dist).add(vGrad);
+  let g, foam = seaFoam(xy);
+  if (F) {
+    const fs = fftSurface(xy0);
+    g = fs.slope.mul(float(1).sub(C.uSlicks.mul(0.5).mul(slickAt(xy)))).add(vGrad);
+    foam = max(foam, capFoam(fs.cap, xy0));
+  } else g = seaRipples(xy, dist).add(vGrad);
   const n = normalize(vec3(g.x.negate(), 1.0, g.y));
   const V = normalize(cameraPosition.sub(vW));
-  const sh = shadeWater(n, V, waterBody(waterDepth(xy)), seaFoam(xy), float(0), dist);
+  const sh = shadeWater(n, V, waterBody(waterDepth(xy)), foam, float(0), dist);
   m.colorNode = Fn(() => {
     if (!inner) Discard(abs(xy.x.sub(CENTER[0])).lessThan(HALF - 2).and(abs(xy.y.sub(CENTER[1])).lessThan(HALF - 2)));
+    if (F && !detail) { const d = abs(xy.sub(F.uPatch.xy)); Discard(max(d.x, d.y).lessThan(F.uPatch.z.mul(0.97))); }
     const u = dot(xy, uDir), v = dot(xy, vec2(uDir.y.negate(), uDir.x));
     const inV = v.greaterThan(uVRange.x).and(v.lessThan(uVRange.y));
     for (let i = 0; i < maxBands; i++) {
@@ -341,7 +412,18 @@ export function waveMaterial() {
   const w0 = positionLocal;   // the strips are built in world coordinates (the mesh is not moved)
   const churn = vnoise3(vec3(w0.xz.mul(0.12), C.uTime.mul(0.9))).mul(0.65).add(vnoise3(vec3(w0.xz.mul(0.35), C.uTime.mul(1.7).add(3.0))).mul(0.35));
   const amt = smoothstep(0.25, 0.9, aFoam);
-  m.positionNode = positionLocal.add(normalLocal.mul(churn.sub(0.35).mul(1.6).mul(amt)));
+  let pos = positionLocal.add(normalLocal.mul(churn.sub(0.35).mul(1.6).mul(amt)));
+  let vXY0 = null;
+  if (F) {
+    // the FFT chop on the strip's flat water (within 0.4-2 m of the background sea's height), so it
+    // meets the open sea's chop at the strip's edges; main.js's surface() does the same for the board
+    const xy0 = vec2(w0.x, w0.z.negate());
+    const sw = swellH(xy0, C.uTime)[0].mul(swellFade(waterDepth(xy0), xy0));
+    const flat = float(1).sub(smoothstep(0.4, 2.0, abs(w0.y.sub(C.uSea).sub(sw))));
+    pos = pos.add(fftDisp(xy0, [0, 1], [1, 1]).mul(patchW(xy0).mul(flat)));
+    vXY0 = varying(xy0);
+  }
+  m.positionNode = pos;
   const vW = varying(m.positionNode), vN = varying(normalLocal), vFoam = varying(aFoam), vThin = varying(aThin);
   const vChurn = varying(churn.mul(amt)), vFx = varying(aFx);
 
@@ -352,6 +434,7 @@ export function waveMaterial() {
   const lfw = length(fwidth(lp));                 // the lace's size on screen (made a variable before the branch, below)
   const V = normalize(cameraPosition.sub(vW));
   const gN = normalize(vN);
+  const fs = F ? fftSurface(vXY0) : null;
   const nOut = Fn(() => {
     const n = select(frontFacing, normalize(vN), normalize(vN).negate()).toVar();
     n.assign(select(dot(n, V).lessThan(0), n.negate(), n));
@@ -370,7 +453,12 @@ export function waveMaterial() {
     // the strip's flat water is drawn as the open sea is
     const gUp = select(gN.y.lessThan(0), gN.negate(), gN);
     const flatW = smoothstep(0.975, 0.997, gUp.y).mul(float(1).sub(smoothstep(0.05, 0.3, vFoam)));
-    const gs = seaRipples(xy, length(cameraPosition.sub(vW)));
+    let gs;
+    if (F) {
+      gs = fs.slope.mul(float(1).sub(C.uSlicks.mul(0.5).mul(slickAt(xy))));
+      // the chop carries on up the face, fading where the foam takes over
+      n.assign(normalize(n.add(vec3(gs.x.negate(), 0, gs.y).mul(float(0.6).mul(float(1).sub(smoothstep(0.2, 0.6, vFoam)))))));
+    } else gs = seaRipples(xy, length(cameraPosition.sub(vW)));
     n.assign(normalize(mix(n, normalize(gUp.add(vec3(gs.x.negate(), 0, gs.y))), flatW)));
     return n;
   })();
@@ -379,7 +467,7 @@ export function waveMaterial() {
     const f = smoothstep(0.12, 0.8, vFoam.mul(vnoise(xy.mul(0.22).add(vec2(0, vW.y.mul(0.3))).add(C.uTime.mul(0.2))).mul(0.8).add(0.6))).toVar();
     const gUp = select(gN.y.lessThan(0), gN.negate(), gN);
     const flatW = smoothstep(0.975, 0.997, gUp.y).mul(float(1).sub(smoothstep(0.05, 0.3, vFoam)));
-    f.assign(mix(f, max(f, seaFoam(xy)), flatW));
+    f.assign(mix(f, max(f, F ? max(seaFoam(xy), capFoam(fs.cap, vXY0)) : seaFoam(xy)), flatW));
     // the lip's falling curtain
     const s1 = vnoise(vec2(along.mul(1.1), up.mul(0.07).add(C.uTime.mul(1.6))));
     const s2 = vnoise(vec2(along.mul(2.9).add(11.0), up.mul(0.12).add(C.uTime.mul(2.3))));

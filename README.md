@@ -87,6 +87,13 @@ Mac; Safari 26) and WebGL 2 elsewhere. The water is rewritten in TSL, three.js's
 - **High and Ultra** add screen-space reflections: the wave's face, the lip, the cliffs and the
   rider are mirrored in the water where they are on screen, in place of the sky the water otherwise
   reflects. Bloom softens the sun's glint.
+- **The sea's chop** is an FFT ocean (`webgpu/ocean-fft.js`, `webgpu/ocean-spectrum.js`): thousands of
+  wind waves from a JONSWAP spectrum, summed each frame on the graphics card in three tiles from
+  500 m down to 17 m, with whitecaps where the crests steepen and foam trails behind them. The
+  swell the board rides is the same as before; the chop rides on it, and the board feels it too.
+  The wind behind it is chosen, not measured: 6 m/s from the north-west at Mavericks, the trade
+  wind from the east-south-east at Teahupo'o. `?wind=8,300` sets another (m/s, from degrees);
+  `?fft=0` turns the FFT sea off. Under WebGL 2 the sea keeps the old ripples.
 - `?webgl` forces the WebGL 2 path, for comparison.
 
 ## How it works
