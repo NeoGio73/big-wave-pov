@@ -146,8 +146,12 @@ const shadeWater = Fn(([n, V, base, foam, thin, dist]) => {
   const fres = pow(float(1).sub(max(dot(n, V), 0)), 5).mul(0.98).add(0.02);
   const R0 = reflect(V.negate(), n), R = vec3(R0.x, abs(R0.y), R0.z);
   const col = base.mul(C.uSkyZenith.mul(C.uAmbient).mul(0.9).add(C.uSunColor.mul(ndl).mul(0.25))).toVar();
-  const back = pow(max(dot(V.negate(), L), 0), 3).mul(1.4).add(0.35);
+  // light through thin water (the lip, the top of the face): the sun's, strongest straight behind it
+  // (water scatters light forward), and the sky's, so a thin lip glows aqua whichever way the sun is
+  const toSun = max(dot(V.negate(), L), 0);
+  const back = pow(toSun, 3).mul(1.4).add(0.35).add(pow(toSun, 12).mul(2.5));
   col.addAssign(C.uGlow.mul(thin).mul(back).mul(C.uSunColor).mul(0.35));
+  col.addAssign(C.uGlow.mul(thin.mul(thin)).mul(mix(C.uSkyHorizon, C.uSkyZenith, 0.5)).mul(1.1));
   col.assign(mix(col, skyColor(R), fres));
   const rl = max(dot(R, L), 0);
   col.addAssign(C.uSunColor.mul(pow(rl, 500).mul(C.uGlint).mul(25).add(pow(rl, 30).mul(C.uSheen).mul(0.35))).mul(float(1).sub(foam)));
@@ -430,7 +434,9 @@ export function waveMaterial() {
   // fragment, as ../water.js waveMaterial
   const xy = vec2(vW.x, vW.z.negate());
   const along = dot(xy, C.uCrest), across = dot(xy, vec2(C.uCrest.y, C.uCrest.x.negate())), up = vW.y.sub(C.uSea);
-  const lp = vec2(along.mul(0.09), up.mul(0.2).add(dot(xy, vec2(C.uCrest.y.negate(), C.uCrest.x)).mul(0.05)));
+  // the lace's pattern space: cells about 4 m along the wave and 3 m up the face (they were 11 m by 5 m,
+  // which drew a coarse network of cracks)
+  const lp = vec2(along.mul(0.24), up.mul(0.3).add(dot(xy, vec2(C.uCrest.y.negate(), C.uCrest.x)).mul(0.1)));
   const lfw = length(fwidth(lp));                 // the lace's size on screen (made a variable before the branch, below)
   const V = normalize(cameraPosition.sub(vW));
   const gN = normalize(vN);
@@ -469,18 +475,20 @@ export function waveMaterial() {
     const flatW = smoothstep(0.975, 0.997, gUp.y).mul(float(1).sub(smoothstep(0.05, 0.3, vFoam)));
     f.assign(mix(f, max(f, F ? max(seaFoam(xy), capFoam(fs.cap, vXY0)) : seaFoam(xy)), flatW));
     // the lip's falling curtain
-    const s1 = vnoise(vec2(along.mul(1.1), up.mul(0.07).add(C.uTime.mul(1.6))));
-    const s2 = vnoise(vec2(along.mul(2.9).add(11.0), up.mul(0.12).add(C.uTime.mul(2.3))));
-    const streak = smoothstep(0.5, 0.78, s1.mul(0.6).add(s2.mul(0.4)));
+    // (its streaks wander sideways as they fall, so they don't line up as even bars)
+    const alongW = along.add(vnoise(vec2(up.mul(0.18).add(C.uTime.mul(0.9)), along.mul(0.25))).sub(0.5).mul(2.2));
+    const s1 = vnoise(vec2(alongW.mul(1.1), up.mul(0.07).add(C.uTime.mul(1.6))));
+    const s2 = vnoise(vec2(alongW.mul(2.9).add(11.0), up.mul(0.12).add(C.uTime.mul(2.3))));
+    const streak = smoothstep(0.6, 0.88, s1.mul(0.6).add(s2.mul(0.4))).mul(vnoise(vec2(alongW.mul(0.35), up.mul(0.15).add(C.uTime.mul(0.7)))).mul(0.6).add(0.4));
     const curtain = clamp(vFx.y.mul(C.uCurtain), 0, 1);
-    f.assign(max(f, streak.mul(curtain)));
+    f.assign(max(f, streak.mul(curtain).mul(0.8)));
     // foam lace on the face near the curl
     const laceAmt = clamp(vFx.x.mul(C.uLace), 0, 1).mul(float(1).sub(smoothstep(0.5, 0.9, vFoam)));
     // TSL writes a node's code where it is first used: toVar() here keeps the derivative out of the branch
     const fw = lfw.toVar();
     If(laceAmt.greaterThan(0.01), () => {
-      const ln = lace(lp.add(vec2(0, C.uTime.mul(0.05))), C.uTime.mul(0.25), laceAmt.mul(0.03).add(0.025), fw);
-      f.assign(max(f, ln.mul(laceAmt).mul(0.9)));
+      const ln = lace(lp.add(vec2(0, C.uTime.mul(0.05))), C.uTime.mul(0.25), laceAmt.mul(0.02).add(0.018), fw);
+      f.assign(max(f, ln.mul(laceAmt).mul(0.6)));
     });
     const body = waterBody(waterDepth(xy)).mul(mix(1.0, C.uFaceLift, smoothstep(0.0, 14.0, up)));
     const thinMore = vThin.mul(curtain.mul(float(1).sub(streak)).mul(0.6).add(1));

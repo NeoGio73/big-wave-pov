@@ -19,7 +19,7 @@ import { ssr } from 'three/addons/tsl/display/SSRNode.js';
 import { bloom } from 'three/addons/tsl/display/BloomNode.js';
 import { fxaa } from 'three/addons/tsl/display/FXAANode.js';
 import { Breaker, LIP, LIP_TIP, CREST, NP, setStripHalfWidth, SHAPE, setLipShape } from '../breaker.js?v=pov1';
-import { common, oceanMaterial, waveMaterial, PALETTE, puffSprites, puffAtlas, sprayPoints, setSSR, setOceanFFT } from './water.js?v=gpu2';
+import { common, oceanMaterial, waveMaterial, PALETTE, puffSprites, puffAtlas, sprayPoints, setSSR, setOceanFFT } from './water.js?v=gpu3';
 import { OceanFFT } from './ocean-fft.js?v=fft1';
 import { upgradeRider } from '../surfer.js?v=pov1';
 import * as Swell from '../swell.js?v=pov1';
