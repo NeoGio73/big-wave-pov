@@ -86,8 +86,13 @@ function setQuality(l) {
   if (typeof refl !== 'undefined') refl.setScale(PALETTE.reflectSize[Q.level]);
 }
 setQuality(Q.level);
-renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 0.55;
+// tone mapping: ?tone=aces|agx|neutral and ?exposure= to compare (the default is set below)
+{
+  const qs = new URLSearchParams(location.search), TM = { aces: THREE.ACESFilmicToneMapping, agx: THREE.AgXToneMapping, neutral: THREE.NeutralToneMapping };
+  const tone = TM[qs.get('tone')] ? qs.get('tone') : 'aces';
+  renderer.toneMapping = TM[tone];
+  renderer.toneMappingExposure = +qs.get('exposure') || { aces: 0.55, agx: 1.0, neutral: 0.7 }[tone];
+}
 document.body.appendChild(renderer.domElement);
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(55, innerWidth / innerHeight, 0.3, 30000);

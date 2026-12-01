@@ -72,6 +72,23 @@ the board. If it still bothers you, press **H** for a level horizon, widen the *
 or switch to the **follow camera** (C or Triangle). The small shake at speed is off if your system
 asks for reduced motion.
 
+## The WebGPU test version
+
+**Try it: https://neogio73.github.io/big-wave-pov/webgpu/**
+
+The same game drawn with three.js r187's WebGPU renderer, to compare with the version above before
+anything replaces it. It uses WebGPU where the browser has it (Chrome and Edge on recent Windows and
+Mac; Safari 26) and WebGL 2 elsewhere. The water is rewritten in TSL, three.js's shading language
+(`webgpu/water.js`); the physics, waves, surfer, sound and controller are the same files.
+
+- **Graphics tier.** As in Daughter, it measures your computer for a couple of seconds once the
+  scene is up and picks Ultra, High, Medium or Low, then steps down later if frames run slow. The
+  menu at the top left overrides it; `?tier=high` in the address skips the measuring.
+- **High and Ultra** add screen-space reflections: the wave's face, the lip, the cliffs and the
+  rider are mirrored in the water where they are on screen, in place of the sky the water otherwise
+  reflects. Bloom softens the sun's glint.
+- `?webgl` forces the WebGL 2 path, for comparison.
+
 ## How it works
 
 - `main.js`: the scene, the sets of waves, the surfer, the cameras (`updateEyesCam` is the POV),
