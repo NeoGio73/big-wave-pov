@@ -12,14 +12,14 @@
 // Address options as ../main.js, plus ?tier=ultra|high|medium|low (no measuring) and ?webgl;
 // for tuning, ?debug=fx|lace|f (the wave's foam) and ?ssrdbg=d|rgb|sky|a (the reflections).
 import * as THREE from 'three/webgpu';
-import { pass, mrt, output, normalView, vec4, float, packNormalToRGB, unpackRGBToNormal, sample, renderOutput, uniform, step, clamp, max, smoothstep } from 'three/tsl';
+import { pass, mrt, output, normalView, vec4, vec3, vec2, float, packNormalToRGB, unpackRGBToNormal, sample, renderOutput, uniform, step, clamp, max, smoothstep, mix, exp, sin, uv, positionWorld, perspectiveDepthToViewZ, Fn, If } from 'three/tsl';
 import { SkyMesh } from 'three/addons/objects/SkyMesh.js';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { ssr } from 'three/addons/tsl/display/SSRNode.js';
 import { bloom } from 'three/addons/tsl/display/BloomNode.js';
 import { fxaa } from 'three/addons/tsl/display/FXAANode.js';
 import { Breaker, LIP, LIP_TIP, CREST, NP, setStripHalfWidth, SHAPE, setLipShape } from '../breaker.js?v=pov1';
-import { common, oceanMaterial, waveMaterial, PALETTE, puffSprites, puffAtlas, sprayPoints, setSSR, setOceanFFT } from './water.js?v=gpu4';
+import { common, oceanMaterial, waveMaterial, PALETTE, puffSprites, puffAtlas, sprayPoints, setSSR, setOceanFFT, setUnderwater, caustics } from './water.js?v=gpu5';
 import { OceanFFT } from './ocean-fft.js?v=fft2';
 import { upgradeRider } from '../surfer.js?v=pov1';
 import * as Swell from '../swell.js?v=pov1';
@@ -116,10 +116,8 @@ if (fft) {
 // The water's colour over the seabed: its extinction per metre for red, green and blue, and the
 // seabed's colour (chosen to match published underwater photographs, not measured): greener coastal
 // water over dark rock at Mavericks; clear tropical water over pale coral and sand at Teahupo'o.
-{
-  const W = { teahupoo: { bed: [0.42, 0.40, 0.31], sigma: [0.35, 0.065, 0.045] } }[SPOT] || { bed: [0.09, 0.1, 0.08], sigma: [0.45, 0.12, 0.13] };
-  common.uBed.value.setRGB(...W.bed); common.uSigma.value.set(...W.sigma);
-}
+const WATER = { teahupoo: { bed: [0.42, 0.40, 0.31], sigma: [0.35, 0.065, 0.045] } }[SPOT] || { bed: [0.09, 0.1, 0.08], sigma: [0.45, 0.12, 0.13] };
+common.uBed.value.setRGB(...WATER.bed); common.uSigma.value.set(...WATER.sigma);
 const coarse = matchMedia('(pointer: coarse)').matches;
 // Graphics tiers, as in Daughter: resolution, how much spray and foam (fx), SSR and bloom.
 // Ultra and High only where WebGPU runs; WebGL 2 tops out at Medium.
@@ -181,7 +179,8 @@ scene.fog = new THREE.FogExp2(common.uFogColor.value.clone(), HZ.fogDensity);
     const dzx = elev(x + 6, y) - elev(x - 6, y), dzy = elev(x, y + 6) - elev(x, y - 6);
     const slope = Math.hypot(dzx, dzy) / 12;
     const above = z - SEA;
-    if (above < 0.8) c.copy(cWet);
+    if (above < -1.5) c.setRGB(...WATER.bed);              // the seabed (seen from under water)
+    else if (above < 0.8) c.copy(cWet);
     else if (slope > 0.7) c.copy(cRock);
     else if (above < 4 && slope < 0.25) c.copy(cSand);
     else c.copy(cScrub).lerp(cRock, smooth(0.35, 0.7, slope));
@@ -195,7 +194,18 @@ scene.fog = new THREE.FogExp2(common.uFogColor.value.clone(), HZ.fogDensity);
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.BufferAttribute(pos, 3)); g.setAttribute('color', new THREE.BufferAttribute(col, 3));
   g.setIndex(idx); g.computeVertexNormals();
-  scene.add(new THREE.Mesh(g, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.95, envMapIntensity: 0.5 })));
+  // under water, the sun's caustics play over the seabed and the rocks (only seen with the eye under water:
+  // from above, the sea is opaque)
+  const tm = new THREE.MeshStandardNodeMaterial({ vertexColors: true, roughness: 0.95, envMapIntensity: 0.5 });
+  const sub = float(SEA).sub(positionWorld.y);
+  tm.emissiveNode = Fn(() => {
+    const e = vec3(0).toVar();
+    If(common.uUnder.greaterThan(0.01).and(sub.greaterThan(0.2)), () => {   // skipped above water (the seabed is hidden)
+      e.assign(common.uSunColor.mul(caustics(vec2(positionWorld.x, positionWorld.z.negate()), sub).mul(smoothstep(0.2, 1.0, sub)).mul(common.uSunDir.y.max(0).mul(0.35))));
+    });
+    return e;
+  })();
+  scene.add(new THREE.Mesh(g, tm));
 }
 
 // ---- the rocks inside the break and the station on Pillar Point (landmarks.js) ----
@@ -256,7 +266,16 @@ if (fft) {
 const oceans = oceanDetail ? [ocean, oceanNear, oceanDetail] : [ocean, oceanNear];
 // the patch to the camera and the chop to time t, before each frame is drawn
 let fftT = -1;
+let underOn = false;
 function updateOcean(t, dt) {
+  // the eye under water: how deep below the surface over it (the surface as the board feels it)
+  const cx0 = camera.position.x, cy0 = -camera.position.z;
+  const depth = SEA + surface(cx0, cy0) - camera.position.y;
+  const target = depth > 0.03 ? 1 : 0;
+  common.uUnder.value += (target - common.uUnder.value) * Math.min(1, (dt > 0 ? dt : 0.016) * 12);
+  common.uCamDepth.value = Math.max(depth, 0);
+  if ((target === 1) !== underOn) { underOn = target === 1; setUnderwater(underOn, oceans.map(o => o.material)); }
+  uNear.value = camera.near; uFar.value = camera.far;
   if (!fft) return;
   const cx = Math.round(camera.position.x / PATCH.snap) * PATCH.snap, cz = Math.round(camera.position.z / PATCH.snap) * PATCH.snap;
   oceanDetail.position.set(cx, SEA, cz);
@@ -1024,7 +1043,8 @@ function updateEyesCam(dt) {
     eyeCam.off.lerp(_eye, 1 - Math.exp(-dt * 22));
     camera.position.copy(rider.group.position).add(eyeCam.off);
   }
-  $('under').style.opacity = under ? 0.93 : board.mode === 'wipe' ? 0.35 : 0;
+  // (lighter than in the original: the water is drawn from below now, and shows through)
+  $('under').style.opacity = under ? 0.45 : board.mode === 'wipe' ? 0.2 : 0;
 
   // which way the head faces. Riding: down the face on the drop, then down the line, at the wall
   // about 40 m ahead along the wave (so the face and the lip stay in view, and in the barrel you
@@ -1414,6 +1434,7 @@ let last = performance.now(), cpuMs = 0;
 const pipeline = new THREE.RenderPipeline(renderer);
 pipeline.outputColorTransform = false;
 const SSR_K = uniform(1.0);
+const uNear = uniform(0.1), uFar = uniform(30000);       // the camera's, for the depth buffer (set each frame)
 const waterMats = [ocean.material, oceanNear.material, wmat];
 let disposables = [];
 function buildPipeline(T) {
@@ -1457,6 +1478,18 @@ function buildPipeline(T) {
     if (SD === 'rgb') hdr = vec4(s.rgb, 1);
     if (SD === 'sky') hdr = vec4(sky.rgb.mul(hit), 1);
     if (SD === 'a') hdr = vec4(s.a.div(200), nTex.a, sky.a, 1);
+  }
+  // Under water: the picture wobbles a little, and with distance everything fades into the water's
+  // colour, red first (the same extinction as the water's colour above), darker the deeper the eye.
+  {
+    const w = common.uUnder, t = common.uTime;
+    const q = uv().add(vec2(sin(uv().y.mul(40).add(t.mul(2.1))), sin(uv().x.mul(33).add(t.mul(1.7)))).mul(0.0025).mul(w));
+    const dist = perspectiveDepthToViewZ(scenePass.getTextureNode('depth').sample(q).r, uNear, uFar).negate();
+    const Tr = exp(common.uSigma.mul(0.8).add(0.03).mul(dist).negate());
+    const light = exp(common.uSigma.mul(common.uCamDepth).negate());
+    const water = common.uShallow.mul(common.uSkyZenith.mul(common.uAmbient).mul(2.2).add(common.uSunColor.mul(0.3))).mul(light);
+    const seen = (T.ssr ? hdr.rgb : color.sample(q).rgb).mul(Tr).add(water.mul(vec3(1).sub(Tr)));
+    hdr = vec4(mix(hdr.rgb, seen, w), 1);
   }
   if (T.bloom) {
     const b = bloom(hdr, T.bloom.strength, T.bloom.radius, T.bloom.threshold);

@@ -101,6 +101,11 @@ Mac; Safari 26) and WebGL 2 elsewhere. The water is rewritten in TSL, three.js's
   colour and how clear the water is are chosen per spot, not measured.
 - **The lip** glows aqua where it is thin, with sky light as well as the sun behind it; the foam
   lace on the face is finer, and the falling lip's streaks no longer line up as bars.
+- **Under water** (a wipeout holds you under): the surface is drawn from below, with Snell's
+  window overhead (the whole sky squeezed into a circle, the rest of the surface a mirror), the
+  water fading everything into its colour with distance, red first, a slight wobble, and the
+  sun's caustics playing over the reef. The dark overlay of the original is lighter, so this shows
+  through.
 - `?webgl` forces the WebGL 2 path, for comparison.
 
 ## How it works

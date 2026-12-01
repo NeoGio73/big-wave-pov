@@ -59,6 +59,8 @@ export const common = {
   // the sea's roughness below what a pixel shows (FFT ocean): slope variance of the ripples too small for
   // the FFT (uRough0), and each cascade's (uSV) with its band of wavelengths (uBandLo, uBandHi; m)
   uRough0: uniform(0), uSV: uniform(new THREE.Vector3()), uBandLo: uniform(new THREE.Vector3(1, 1, 1)), uBandHi: uniform(new THREE.Vector3(2, 2, 2)),
+  // the eye under water (0..1, eased) and how deep, m (main.js, each frame)
+  uUnder: uniform(0), uCamDepth: uniform(0),
   // SSR on or off (main.js): the water then tells SSR, through the MRT, how reflective each pixel is
   ssr: false,
 };
@@ -191,6 +193,32 @@ const shadeWater = Fn(([n, V, base, foam, thin, dist, rough2]) => {
   const fog = float(1).sub(exp(dist.negate().mul(C.uFogDensity)));
   return vec4(mix(col, C.uFogColor, fog), fres.mul(float(1).sub(f)).mul(float(1).sub(fog)));
 });
+// The surface seen from under water: n the surface's normal (up), V toward the eye (down). Looking
+// up, the sky shows through Snell's window, a circle about 97 degrees across (the light from the
+// whole sky bent into it, brightest round its rim); outside it the surface is a mirror (total
+// internal reflection) showing the dim water below. Foam from below is bright.
+const shadeUnder = (n, V, foam) => {
+  const d = V.negate();                                          // the eye's ray, going up
+  const cosI = clamp(dot(d, n), 0, 1), sinT = sqrt(float(1).sub(cosI.mul(cosI))).mul(1.333);
+  const win = float(1).sub(smoothstep(0.93, 1.0, sinT));
+  const cosT = sqrt(max(float(1).sub(sinT.mul(sinT)), 0));
+  const h = normalize(vec2(d.x, d.z).add(1e-5)), sky = skyColor(vec3(h.x.mul(min(sinT, 1)), cosT, h.y.mul(min(sinT, 1))));
+  const rim = smoothstep(0.7, 0.98, sinT).mul(win).mul(0.5);
+  const below = C.uShallow.mul(C.uSkyZenith.mul(C.uAmbient)).mul(0.9);  // the water lit from above, seen in the mirror
+  const col = mix(below, sky.mul(0.85).add(C.uSkyHorizon.mul(rim)), win);
+  const foamCol = C.uFoamTint.mul(C.uSkyZenith.mul(1.2).add(C.uSunColor.mul(0.25)));
+  return mix(col, foamCol, clamp(foam, 0, 1));
+};
+// Caustics: the sun's light focused by the waves into a moving net of bright lines on the seabed
+// (and anything else under water), fading with depth. xy in metres.
+export const caustics = (xy, depth) => {
+  const p = xy.mul(0.55);
+  const w = vec2(vnoise(p.mul(0.5)), vnoise(p.mul(0.5).add(4.7))).sub(0.5).mul(1.2);
+  const e1 = cellEdge(p.add(w), C.uTime.mul(0.9)), e2 = cellEdge(p.mul(1.6).add(w.yx).add(9.1), C.uTime.mul(1.2));
+  const c1 = exp(e1.mul(-9)), c2 = exp(e2.mul(-9));
+  return c1.mul(c2).mul(3).add(c1.add(c2).mul(0.25)).mul(exp(depth.mul(-0.12)));
+};
+
 // what the water hands to SSR (only while SSR is on: a material's MRT must match the pass's).
 // normal.a = how strongly it reflects; sky = the sky it reflects, weighted the way SSRNode weights a hit
 // (its Fresnel coefficient), so main.js can swap that sky for the reflected scene where a ray hits;
@@ -326,10 +354,15 @@ export function oceanMaterial(maxBands, inner, detail = false) {
       const band = uBands.element(i);
       Discard(inV.and(band.z.greaterThan(0.5)).and(abs(u.sub(band.x)).lessThan(band.y)));
     }
-    return vec4(sh.rgb, 1);
+    // from below (main.js draws both sides only while the eye is under water)
+    return select(frontFacing, vec4(sh.rgb, 1), vec4(shadeUnder(n, V, foam), 1));
   })();
   setReflectivity(m, n, V, sh.a);
   return m;
+}
+// the open sea's materials: both sides while the eye is under water, only the top otherwise
+export function setUnderwater(on, materials) {
+  for (const m of materials) { const side = on ? THREE.DoubleSide : THREE.FrontSide; if (m.side !== side) { m.side = side; m.needsUpdate = true; } }
 }
 
 // ---- foam puffs: soft clumps of whitewater as camera-facing sprites (see ../water.js) ----
@@ -527,7 +560,9 @@ export function waveMaterial() {
     const sh = shadeWater(nOut, V, body, f, thinMore, dist, F ? roughAt(vXY0) : float(0));
     const col = sh.rgb.mul(mix(1.0, vChurn.div(max(smoothstep(0.25, 0.9, vFoam), 0.05)).mul(0.5).add(0.72), f));
     if (new URLSearchParams(location.search).get('debug') === 'f') return vec4(f, laceAmt, fw.mul(10), 1);
-    return vec4(col, 1);
+    // from under water: the wave's underside, lit through it, whitewater bright
+    const nUp = select(gN.y.lessThan(0), gN.negate(), gN);
+    return select(C.uUnder.greaterThan(0.5), vec4(shadeUnder(nUp, V, f), 1), vec4(col, 1));
   })();
   const DBG = new URLSearchParams(location.search).get('debug');
   if (DBG === 'fx') m.colorNode = vec4(vFx.x, vFoam, vFx.y, 1);
