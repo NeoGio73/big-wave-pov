@@ -94,6 +94,13 @@ Mac; Safari 26) and WebGL 2 elsewhere. The water is rewritten in TSL, three.js's
   The wind behind it is chosen, not measured: 6 m/s from the north-west at Mavericks, the trade
   wind from the east-south-east at Teahupo'o. `?wind=8,300` sets another (m/s, from degrees);
   `?fft=0` turns the FFT sea off. Under WebGL 2 the sea keeps the old ripples.
+- **Water colour and glare.** In shallow water the seabed shows through, red light fading first
+  (Beer-Lambert), so a pale reef bottom turns the water turquoise. Where the chop's ripples are
+  too small for a pixel, the sky's reflection blurs and the sun's glint spreads into a wider,
+  dimmer glitter path, by the roughness Cox and Munk measured at sea for that wind. The seabed's
+  colour and how clear the water is are chosen per spot, not measured.
+- **The lip** glows aqua where it is thin, with sky light as well as the sun behind it; the foam
+  lace on the face is finer, and the falling lip's streaks no longer line up as bars.
 - `?webgl` forces the WebGL 2 path, for comparison.
 
 ## How it works

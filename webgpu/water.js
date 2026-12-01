@@ -14,7 +14,7 @@
 import * as THREE from 'three/webgpu';
 import {
   Fn, If, uniform, uniformArray, texture, attribute, varying, vec2, vec3, vec4, float, sin, cos, dot, fract, floor,
-  mix, smoothstep, clamp, max, min, abs, pow, exp, sqrt, length, normalize, reflect, select, fwidth, Discard,
+  mix, smoothstep, clamp, max, min, abs, pow, exp, log, sqrt, length, normalize, reflect, select, fwidth, Discard,
   positionLocal, normalLocal, modelWorldMatrix, modelViewMatrix, cameraPosition, cameraViewMatrix, frontFacing,
   mrt, packNormalToRGB, uv, instancedDynamicBufferAttribute, materialOpacity,
 } from 'three/tsl';
@@ -53,6 +53,12 @@ export const common = {
   uFogDensity: uniform(HZ.fogDensity), uTime: uniform(0), uSea: uniform(0),
   uDepth: { value: null }, uDepthRect: uniform(new THREE.Vector4()),
   uFoam: { value: null }, uFoamRect: uniform(new THREE.Vector4()),
+  // the water's colour over the seabed (Beer-Lambert): the seabed's colour and the water's extinction
+  // per metre for red, green and blue light (main.js sets them per spot)
+  uBed: uniform(new THREE.Color(0.09, 0.1, 0.08)), uSigma: uniform(new THREE.Vector3(0.45, 0.12, 0.13)),
+  // the sea's roughness below what a pixel shows (FFT ocean): slope variance of the ripples too small for
+  // the FFT (uRough0), and each cascade's (uSV) with its band of wavelengths (uBandLo, uBandHi; m)
+  uRough0: uniform(0), uSV: uniform(new THREE.Vector3()), uBandLo: uniform(new THREE.Vector3(1, 1, 1)), uBandHi: uniform(new THREE.Vector3(2, 2, 2)),
   // SSR on or off (main.js): the water then tells SSR, through the MRT, how reflective each pixel is
   ssr: false,
 };
@@ -108,7 +114,25 @@ const seaFoam = xy => {
   const pattern = vnoise(xy.mul(0.16).add(C.uTime.mul(0.05))).mul(0.6).add(vnoise(xy.mul(0.5)).mul(0.4));
   return smoothstep(0.15, 0.85, clamp(f.mul(pattern.mul(0.9).add(0.55)), 0, 1));
 };
-const waterBody = depth => mix(C.uShallow, C.uDeep, smoothstep(3.0, 28.0, depth));
+// The water's own colour at a point `depth` metres deep, seen along V (to the eye): the colour the
+// water scatters back (as before: the spot's shallow colour shading to its deep one from 3 to 28 m),
+// and, where it is shallow enough, the seabed through it. Light goes down to the seabed and back up
+// toward the eye losing red first (Beer-Lambert, per channel), so a pale bottom shows turquoise.
+// bedDepth (default depth): how much water lies between the seabed and the eye's line (more up a face).
+const waterBody = (depth, V, bedDepth = depth) => {
+  const scatter = mix(C.uShallow, C.uDeep, smoothstep(3.0, 28.0, depth));
+  const path = bedDepth.mul(float(1).add(float(1).div(max(V.y, 0.2))));
+  const T = exp(C.uSigma.mul(path).negate());
+  return C.uBed.mul(T).add(scatter.mul(vec3(1).sub(T)));
+};
+// how rough the sea is at this pixel beyond the slopes it draws: the ripples too small for the FFT,
+// plus each cascade's waves where they are smaller than the pixel (mipmapping has averaged them flat)
+const roughAt = xy => {
+  if (!F) return float(0);
+  const lf = log(max(length(fwidth(xy)), 1e-4).mul(2));
+  const lost = smoothstep(log(C.uBandLo), log(C.uBandHi), vec3(lf));
+  return C.uRough0.add(dot(C.uSV, lost));
+};
 // foam lace: the edges of moving cells (a Voronoi pattern), broken into pieces
 const hash2 = Fn(([p]) => {
   const p3 = fract(vec3(p.x, p.y, p.x).mul(vec3(0.1031, 0.103, 0.0973))).toVar();
@@ -140,11 +164,14 @@ const lace = Fn(([p, t, width, fw]) => {
 });
 // the water's colour (rgb) and how much of it is the sky's reflection (a: its Fresnel term,
 // none under foam), which SSR uses to mirror the scene there
-const shadeWater = Fn(([n, V, base, foam, thin, dist]) => {
+// rough2: slope variance the pixel doesn't draw; it blurs the sky's reflection and spreads the sun's
+// glint (wider and dimmer: the glitter path on a rough sea)
+const shadeWater = Fn(([n, V, base, foam, thin, dist, rough2]) => {
   const L = C.uSunDir;
   const ndl = max(dot(n, L), 0);
   const fres = pow(float(1).sub(max(dot(n, V), 0)), 5).mul(0.98).add(0.02);
   const R0 = reflect(V.negate(), n), R = vec3(R0.x, abs(R0.y), R0.z);
+  const r = sqrt(rough2);
   const col = base.mul(C.uSkyZenith.mul(C.uAmbient).mul(0.9).add(C.uSunColor.mul(ndl).mul(0.25))).toVar();
   // light through thin water (the lip, the top of the face): the sun's, strongest straight behind it
   // (water scatters light forward), and the sky's, so a thin lip glows aqua whichever way the sun is
@@ -152,9 +179,12 @@ const shadeWater = Fn(([n, V, base, foam, thin, dist]) => {
   const back = pow(toSun, 3).mul(1.4).add(0.35).add(pow(toSun, 12).mul(2.5));
   col.addAssign(C.uGlow.mul(thin).mul(back).mul(C.uSunColor).mul(0.35));
   col.addAssign(C.uGlow.mul(thin.mul(thin)).mul(mix(C.uSkyHorizon, C.uSkyZenith, 0.5)).mul(1.1));
-  col.assign(mix(col, skyColor(R), fres));
+  const sky = skyColor(R).mul(0.5).add(skyColor(normalize(R.add(vec3(0, r, 0)))).mul(0.25))
+    .add(skyColor(normalize(vec3(R.x, max(R.y.sub(r), 0.0), R.z))).mul(0.25));
+  col.assign(mix(col, sky, fres));
   const rl = max(dot(R, L), 0);
-  col.addAssign(C.uSunColor.mul(pow(rl, 500).mul(C.uGlint).mul(25).add(pow(rl, 30).mul(C.uSheen).mul(0.35))).mul(float(1).sub(foam)));
+  const e = clamp(float(1).div(rough2.add(0.002)), 30, 500);
+  col.addAssign(C.uSunColor.mul(pow(rl, e).mul(e.div(500)).mul(C.uGlint).mul(25).add(pow(rl, 30).mul(C.uSheen).mul(0.35))).mul(float(1).sub(foam)));
   const foamCol = C.uFoamTint.mul(C.uSkyZenith.mul(1.1).add(C.uSunColor.mul(0.45).mul(ndl.mul(0.6).add(0.4))));
   const f = clamp(foam, 0, 1);
   col.assign(mix(col, foamCol, f));
@@ -286,7 +316,7 @@ export function oceanMaterial(maxBands, inner, detail = false) {
   } else g = seaRipples(xy, dist).add(vGrad);
   const n = normalize(vec3(g.x.negate(), 1.0, g.y));
   const V = normalize(cameraPosition.sub(vW));
-  const sh = shadeWater(n, V, waterBody(waterDepth(xy)), foam, float(0), dist);
+  const sh = shadeWater(n, V, waterBody(waterDepth(xy), V), foam, float(0), dist, roughAt(xy0));
   m.colorNode = Fn(() => {
     if (!inner) Discard(abs(xy.x.sub(CENTER[0])).lessThan(HALF - 2).and(abs(xy.y.sub(CENTER[1])).lessThan(HALF - 2)));
     if (F && !detail) { const d = abs(xy.sub(F.uPatch.xy)); Discard(max(d.x, d.y).lessThan(F.uPatch.z.mul(0.97))); }
@@ -490,9 +520,11 @@ export function waveMaterial() {
       const ln = lace(lp.add(vec2(0, C.uTime.mul(0.05))), C.uTime.mul(0.25), laceAmt.mul(0.02).add(0.018), fw);
       f.assign(max(f, ln.mul(laceAmt).mul(0.6)));
     });
-    const body = waterBody(waterDepth(xy)).mul(mix(1.0, C.uFaceLift, smoothstep(0.0, 14.0, up)));
+    // up the face, the water column is the face's height over the seabed: looking into it shows no seabed
+    const wd = waterDepth(xy);
+    const body = waterBody(wd, V, wd.add(max(up, 0).mul(3))).mul(mix(1.0, C.uFaceLift, smoothstep(0.0, 14.0, up)));
     const thinMore = vThin.mul(curtain.mul(float(1).sub(streak)).mul(0.6).add(1));
-    const sh = shadeWater(nOut, V, body, f, thinMore, dist);
+    const sh = shadeWater(nOut, V, body, f, thinMore, dist, F ? roughAt(vXY0) : float(0));
     const col = sh.rgb.mul(mix(1.0, vChurn.div(max(smoothstep(0.25, 0.9, vFoam), 0.05)).mul(0.5).add(0.72), f));
     if (new URLSearchParams(location.search).get('debug') === 'f') return vec4(f, laceAmt, fw.mul(10), 1);
     return vec4(col, 1);

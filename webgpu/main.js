@@ -19,8 +19,8 @@ import { ssr } from 'three/addons/tsl/display/SSRNode.js';
 import { bloom } from 'three/addons/tsl/display/BloomNode.js';
 import { fxaa } from 'three/addons/tsl/display/FXAANode.js';
 import { Breaker, LIP, LIP_TIP, CREST, NP, setStripHalfWidth, SHAPE, setLipShape } from '../breaker.js?v=pov1';
-import { common, oceanMaterial, waveMaterial, PALETTE, puffSprites, puffAtlas, sprayPoints, setSSR, setOceanFFT } from './water.js?v=gpu3';
-import { OceanFFT } from './ocean-fft.js?v=fft1';
+import { common, oceanMaterial, waveMaterial, PALETTE, puffSprites, puffAtlas, sprayPoints, setSSR, setOceanFFT } from './water.js?v=gpu4';
+import { OceanFFT } from './ocean-fft.js?v=fft2';
 import { upgradeRider } from '../surfer.js?v=pov1';
 import * as Swell from '../swell.js?v=pov1';
 import { Board, buildRider } from '../rider.js?v=pov1';
@@ -105,6 +105,21 @@ const SEA_STATE = { teahupoo: { U: 6, fetch: 100e3, fromDeg: 120 } }[SPOT] || { 
 { const w = (qsF.get('wind') || '').split(',').map(Number); if (w[0] > 0) SEA_STATE.U = w[0]; if (w.length > 1 && isFinite(w[1])) SEA_STATE.fromDeg = w[1]; if (w[2] > 0) SEA_STATE.fetch = w[2] * 1000; }
 const fft = isWebGPU && qsF.get('fft') !== '0' ? new OceanFFT(renderer, SEA_STATE, { N: +qsF.get('fftn') || 256 }) : null;
 const FFTP = setOceanFFT(fft);
+if (fft) {
+  // the slopes no pixel can draw: each cascade's when its waves are smaller than the pixel, and always
+  // the ripples shorter than the FFT's (15 cm): Cox and Munk's measured slope variance for this wind,
+  // 0.003 + 0.00512 U, less what the FFT resolves, halved to keep some sparkle in the glint
+  const sv = fft.slopeVar, total = sv.reduce((a, b) => a + b, 0);
+  common.uRough0.value = Math.max(0.002, 0.5 * (0.003 + 0.00512 * SEA_STATE.U - total));
+  common.uSV.value.set(...sv); common.uBandLo.value.set(...fft.bands.map(b => b[0])); common.uBandHi.value.set(...fft.bands.map(b => b[1]));
+}
+// The water's colour over the seabed: its extinction per metre for red, green and blue, and the
+// seabed's colour (chosen to match published underwater photographs, not measured): greener coastal
+// water over dark rock at Mavericks; clear tropical water over pale coral and sand at Teahupo'o.
+{
+  const W = { teahupoo: { bed: [0.42, 0.40, 0.31], sigma: [0.35, 0.065, 0.045] } }[SPOT] || { bed: [0.09, 0.1, 0.08], sigma: [0.45, 0.12, 0.13] };
+  common.uBed.value.setRGB(...W.bed); common.uSigma.value.set(...W.sigma);
+}
 const coarse = matchMedia('(pointer: coarse)').matches;
 // Graphics tiers, as in Daughter: resolution, how much spray and foam (fx), SSR and bloom.
 // Ultra and High only where WebGPU runs; WebGL 2 tops out at Medium.

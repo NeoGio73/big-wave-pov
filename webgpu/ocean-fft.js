@@ -15,7 +15,7 @@
 // The heights the board needs come from the same waves summed on the CPU (ocean-spectrum.js).
 import * as THREE from 'three/webgpu';
 import { Fn, instancedArray, instanceIndex, uniform, vec2, vec4, float, uint, uvec2, textureStore, cos, sin, max, min, smoothstep, select } from 'three/tsl';
-import { buildCascades, butterflies, heightFromModes } from './ocean-spectrum.js?v=fft1';
+import { buildCascades, butterflies, heightFromModes } from './ocean-spectrum.js?v=fft2';
 
 export class OceanFFT {
   // sea: { U, fetch, fromDeg, Hs? }; opts: { N, Ls, seed, chop }
@@ -24,6 +24,7 @@ export class OceanFFT {
     const C = Ls.length, NN = N * N, S = Math.log2(N);
     const spec = buildCascades(sea, N, Ls, seed);
     this.Hs = spec.Hs; this.Tp = spec.Tp; this.modes = spec.modes.filter(m => m.c < 2).slice(0, 512);
+    this.slopeVar = spec.slopeVar; this.bands = spec.bands;
     const cat = key => { const a = new Float32Array(C * NN * 4); spec.cascades.forEach((c, i) => a.set(c[key], i * NN * 4)); return a; };
     const H0 = instancedArray(cat('h0'), 'vec4'), KW = instancedArray(cat('kw'), 'vec4');
     const BF = instancedArray(butterflies(N), 'vec4');

@@ -107,7 +107,12 @@ export function buildCascades(sea, N, Ls, seed = 1234) {
     delete out[c].amp;
   });
   modes.sort((p, q) => q.a - p.a);
-  return { cascades: out, modes, Hs, Tp, kCut };
+  // each cascade's slope variance (sum of (a k)^2 / 2) and its band of wavelengths (m): when its waves
+  // are smaller than a pixel, the water's materials turn their averaged-away slopes into roughness
+  const slopeVar = Ls.map(() => 0);
+  for (const m of modes) slopeVar[m.c] += (m.a * Math.hypot(m.kx, m.ky)) ** 2 / 2;
+  const bands = Ls.map((L, c) => [2 * Math.PI / kCut[c], c === 0 ? L : 2 * Math.PI / kCut[c - 1]]);
+  return { cascades: out, modes, Hs, Tp, kCut, slopeVar, bands };
 }
 
 // Height of the chop at (x east, y north) at time t, summing the given modes:
